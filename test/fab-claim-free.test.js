@@ -40,6 +40,7 @@ function createFake() {
     states: new Map(), // listing uid -> { uid, acquired }
     claimResponses: new Map(), // listing uid -> { status, body }
     hook: null, // optional (call) => Response | undefined, runs before routing
+    holds: [], // pending holdNext() gates: { match, gate, reached }
   };
 }
 
@@ -89,9 +90,17 @@ async function fakeFetch(input, init = {}) {
     headers,
     body,
     credentials: init.credentials,
+    keepalive: init.keepalive,
     signal: init.signal,
   };
   fake.calls.push(call);
+
+  const holdIndex = fake.holds.findIndex((h) => h.match(call));
+  if (holdIndex !== -1) {
+    const [hold] = fake.holds.splice(holdIndex, 1);
+    hold.reached();
+    await hold.gate;
+  }
 
   const hooked = fake.hook?.(call);
   if (hooked) return hooked;
@@ -153,6 +162,58 @@ const patchCalls = () => fake.calls.filter((c) => c.method === "PATCH");
 const patchValues = () => patchCalls().map((c) => c.body.show_my_library_products);
 const callsTo = (path) => fake.calls.filter((c) => c.path === path);
 
+/** A promise with its resolve function exposed. */
+function deferred() {
+  let resolve;
+  const promise = new Promise((r) => (resolve = r));
+  return { promise, resolve };
+}
+
+/**
+ * Holds the next request matching `match` until release() is called, so a test can act while an
+ * operation is in flight. `reached` resolves once the request has arrived at the fake.
+ */
+function holdNext(match) {
+  const gate = deferred();
+  const reached = deferred();
+  fake.holds.push({ match, gate: gate.promise, reached: reached.resolve });
+  return { release: gate.resolve, reached: reached.promise };
+}
+
+// ---- window event listeners ----
+// window.addEventListener/removeEventListener are replaced by a small registry so tests can see the
+// "pagehide" listener and fire it deterministically.
+const originalAddEventListener = globalThis.addEventListener;
+const originalRemoveEventListener = globalThis.removeEventListener;
+let windowListeners;
+
+function resetWindowListeners() {
+  windowListeners = { added: [], removed: [], active: [] };
+}
+
+function stubAddEventListener(type, fn) {
+  windowListeners.added.push([type, fn]);
+  if (!windowListeners.active.some(([t, f]) => t === type && f === fn)) {
+    windowListeners.active.push([type, fn]);
+  }
+}
+
+function stubRemoveEventListener(type, fn) {
+  windowListeners.removed.push([type, fn]);
+  windowListeners.active = windowListeners.active.filter(([t, f]) => !(t === type && f === fn));
+}
+
+const listenersOf = (list, type) => list.filter(([t]) => t === type).map(([, fn]) => fn);
+const addedPageHide = () => listenersOf(windowListeners.added, "pagehide");
+const removedPageHide = () => listenersOf(windowListeners.removed, "pagehide");
+const activePageHide = () => listenersOf(windowListeners.active, "pagehide");
+
+/** Calls every registered "pagehide" listener, like a browser does when the tab is closed or reloaded. */
+function firePageHide() {
+  const event = new Event("pagehide");
+  for (const fn of activePageHide()) fn.call(window, event);
+}
+
 /** Shorthand for claimFreeFabListings with zero delays. */
 const run = (opts = {}) => window.claimFreeFabListings({ delayMs: 0, pageDelayMs: 0, ...opts });
 
@@ -167,6 +228,9 @@ beforeAll(async () => {
   globalThis.window = globalThis;
   globalThis.document = { cookie: "fab_csrftoken=test-token", querySelector: () => null };
   globalThis.fetch = fakeFetch;
+  globalThis.addEventListener = stubAddEventListener;
+  globalThis.removeEventListener = stubRemoveEventListener;
+  resetWindowListeners();
   fake = createFake();
   consoleSpies = ["log", "warn", "error", "table", "info"].map((m) =>
     spyOn(console, m).mockImplementation(() => {})
@@ -176,10 +240,14 @@ beforeAll(async () => {
 
 afterAll(() => {
   globalThis.fetch = originalFetch;
+  globalThis.addEventListener = originalAddEventListener;
+  globalThis.removeEventListener = originalRemoveEventListener;
   for (const spy of consoleSpies) spy.mockRestore();
   delete globalThis.getFabFreeStats;
   delete globalThis.claimFreeFabListings;
   delete globalThis.__fabClaimSummary;
+  delete globalThis.__fabClaimLock;
+  delete globalThis.fabClaimStop;
   delete globalThis.document;
   delete globalThis.window;
 });
@@ -190,11 +258,18 @@ beforeEach(() => {
   document.cookie = "fab_csrftoken=test-token";
   document.querySelector = () => null;
   delete window.__fabClaimSummary;
+  delete window.__fabClaimLock;
+  delete window.fabClaimStop;
+  resetWindowListeners();
 });
 
 afterEach(() => {
   // Every request must hit a known route of the fake API.
   expect(fake.unexpected).toEqual([]);
+  // No operation may leave the stats/claim lock behind (cleared first so one failure does not cascade).
+  const leakedLock = window.__fabClaimLock;
+  delete window.__fabClaimLock;
+  expect(leakedLock).toBeUndefined();
 });
 
 describe("loading", () => {
@@ -254,7 +329,7 @@ describe("getFabFreeStats", () => {
   test("handles a response without aggregations", async () => {
     fake.hook = (c) => (c.path === "/i/listings/search" ? json({ results: [] }) : undefined);
     const stats = await window.getFabFreeStats();
-    expect(stats).toEqual({ total: 0, byType: {}, buckets: {} });
+    expect(stats).toEqual({ total: 0, byType: {}, buckets: {}, ownedHidden: true });
   });
 
   test("sends an aggregation-only search (count=0, no sort_by) with the filters", async () => {
@@ -856,5 +931,780 @@ describe("partitioning", () => {
     expect(summary.items.map((i) => i.uid)).toEqual(["shared", "only-ab", "only-a"]);
     expect(summary.verifiedFound).toBe(3);
     expect(summary.partitionsCompleted).toBe(2);
+  });
+});
+
+describe("maxConsecutiveFailures", () => {
+  /** Makes the claim POST of every given uid answer with a non-blocking HTTP 400. */
+  function failing(...uids) {
+    for (const uid of uids) fake.claimResponses.set(uid, { status: 400, body: "bad offer" });
+  }
+  const ids = (n, prefix = "f") => Array.from({ length: n }, (_, i) => prefix + i);
+  const errorLines = () => console.error.mock.calls.map((args) => String(args[0]));
+
+  test("stops after 5 failed claims in a row by default", async () => {
+    const uids = ids(7);
+    singleTypeScope(
+      uids.map((uid) => listing(uid)),
+      [listing("next-page")]
+    );
+    failing(...uids);
+    const summary = await run();
+    expect(summary.stoppedReason).toBe("too_many_failures");
+    expect(claimedUids()).toEqual(uids.slice(0, 5));
+    expect(summary.failed.map((f) => f.uid)).toEqual(uids.slice(0, 5));
+    expect(summary.failed.every((f) => f.status === 400)).toBe(true);
+    expect(summary.claimed).toBe(0);
+    expect(summary.active).toBe(false);
+    // The run ends there: no further page and the partition is not marked complete.
+    expect(pageCalls()).toHaveLength(1);
+    expect(summary.partitionsCompleted).toBe(0);
+    expect(errorLines()).toContain(
+      "[FabClaim] Stopped after 5 failed claims in a row. Check summary.failed before resuming."
+    );
+    expect(patchValues()).toEqual([false, true]);
+  });
+
+  test("fewer failures than the default limit do not stop the run", async () => {
+    const uids = ids(4);
+    singleTypeScope([...uids.map((uid) => listing(uid)), listing("ok")]);
+    failing(...uids);
+    const summary = await run();
+    expect(summary.stoppedReason).toBeNull();
+    expect(claimedUids()).toEqual([...uids, "ok"]);
+    expect(summary.claimed).toBe(1);
+  });
+
+  test("honors a custom limit", async () => {
+    const uids = ids(5);
+    singleTypeScope(uids.map((uid) => listing(uid)));
+    failing(...uids);
+    const summary = await run({ maxConsecutiveFailures: 2 });
+    expect(summary.stoppedReason).toBe("too_many_failures");
+    expect(claimedUids()).toEqual(uids.slice(0, 2));
+    expect(errorLines()).toContain(
+      "[FabClaim] Stopped after 2 failed claims in a row. Check summary.failed before resuming."
+    );
+  });
+
+  test("a limit of 1 stops on the first failure", async () => {
+    singleTypeScope([listing("a"), listing("b")]);
+    failing("a");
+    const summary = await run({ maxConsecutiveFailures: 1 });
+    expect(summary.stoppedReason).toBe("too_many_failures");
+    expect(claimedUids()).toEqual(["a"]);
+  });
+
+  test.each([0, Infinity])("maxConsecutiveFailures: %p never stops the run", async (limit) => {
+    const uids = ids(8);
+    singleTypeScope(uids.map((uid) => listing(uid)), [listing("last")]);
+    failing(...uids);
+    const summary = await run({ maxConsecutiveFailures: limit });
+    expect(summary.stoppedReason).toBeNull();
+    expect(claimedUids()).toEqual([...uids, "last"]);
+    expect(summary.failed).toHaveLength(8);
+    expect(summary.claimed).toBe(1);
+    expect(summary.partitionsCompleted).toBe(1);
+  });
+
+  test("a successful claim resets the counter", async () => {
+    singleTypeScope(["a", "b", "c", "d", "e", "f", "g"].map((uid) => listing(uid)));
+    failing("a", "c", "e", "f");
+    const summary = await run({ maxConsecutiveFailures: 2 });
+    expect(summary.stoppedReason).toBe("too_many_failures");
+    expect(claimedUids()).toEqual(["a", "b", "c", "d", "e", "f"]);
+    expect(summary.claimed).toBe(2);
+    expect(summary.failed.map((f) => f.uid)).toEqual(["a", "c", "e", "f"]);
+  });
+
+  test("failures in a row are counted across page boundaries", async () => {
+    singleTypeScope([listing("a"), listing("b")], [listing("c"), listing("d")], [listing("e")]);
+    failing("a", "b", "c");
+    const summary = await run({ maxConsecutiveFailures: 3 });
+    expect(summary.stoppedReason).toBe("too_many_failures");
+    expect(claimedUids()).toEqual(["a", "b", "c"]);
+    expect(pageCalls()).toHaveLength(2);
+  });
+
+  test("a blocking 429 still stops immediately with blocked_http_429", async () => {
+    singleTypeScope([listing("a"), listing("b"), listing("c")]);
+    failing("a");
+    fake.claimResponses.set("b", { status: 429, body: "slow down" });
+    const summary = await run({ maxConsecutiveFailures: 2 });
+    expect(summary.stoppedReason).toBe("blocked_http_429");
+    expect(claimedUids()).toEqual(["a", "b"]);
+    expect(errorLines().some((line) => line.includes("failed claims in a row"))).toBe(false);
+  });
+
+  test("a block wins over a limit of 1", async () => {
+    singleTypeScope([listing("a"), listing("b")]);
+    fake.claimResponses.set("a", { status: 429, body: "slow down" });
+    const summary = await run({ maxConsecutiveFailures: 1 });
+    expect(summary.stoppedReason).toBe("blocked_http_429");
+    expect(claimedUids()).toEqual(["a"]);
+  });
+
+  test("a dry run never claims, so the limit never applies", async () => {
+    const uids = ids(3);
+    singleTypeScope(uids.map((uid) => listing(uid)));
+    failing(...uids);
+    const summary = await run({ dryRun: true, maxItems: 10, maxConsecutiveFailures: 1 });
+    expect(summary.stoppedReason).toBeNull();
+    expect(summary.items.map((i) => i.uid)).toEqual(uids);
+    expect(claimCalls()).toHaveLength(0);
+  });
+});
+
+describe("single-operation lock", () => {
+  const usersMe = (c) => c.path === "/i/users/me";
+
+  test("a second claim run is refused while one is active and leaves it untouched", async () => {
+    singleTypeScope([listing("a")]);
+    const hold = holdNext(usersMe);
+    const first = run();
+    // The lock is taken synchronously, before the first request.
+    expect(window.__fabClaimLock).toBe("claimFreeFabListings");
+    const firstStop = window.fabClaimStop;
+    const firstSummary = window.__fabClaimSummary;
+    const callsBefore = fake.calls.length;
+
+    const err = await run().catch((e) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err.message).toBe(
+      "[FabClaim] claimFreeFabListings is already running. Call window.fabClaimStop?.() and wait for it to finish first."
+    );
+    expect(fake.calls.length).toBe(callsBefore);
+    expect(window.fabClaimStop).toBe(firstStop);
+    expect(window.__fabClaimSummary).toBe(firstSummary);
+    expect(window.__fabClaimLock).toBe("claimFreeFabListings");
+
+    hold.release();
+    const summary = await first;
+    expect(summary).toBe(firstSummary);
+    expect(summary.claimed).toBe(1);
+    expect(claimedUids()).toEqual(["a"]);
+    expect(patchValues()).toEqual([false, true]);
+    expect(window.__fabClaimLock).toBeUndefined();
+    expect(window.fabClaimStop).toBeUndefined();
+  });
+
+  test("getFabFreeStats is refused while a claim run is active", async () => {
+    const hold = holdNext(usersMe);
+    const active = run();
+    const callsBefore = fake.calls.length;
+    await expect(window.getFabFreeStats()).rejects.toThrow(/claimFreeFabListings is already running/);
+    expect(fake.calls.length).toBe(callsBefore);
+    hold.release();
+    await active;
+    expect(window.__fabClaimLock).toBeUndefined();
+  });
+
+  test("claimFreeFabListings and a second getFabFreeStats are refused while stats are running", async () => {
+    const hold = holdNext(usersMe);
+    const stats = window.getFabFreeStats();
+    expect(window.__fabClaimLock).toBe("getFabFreeStats");
+    const callsBefore = fake.calls.length;
+
+    await expect(run()).rejects.toThrow(/getFabFreeStats is already running/);
+    await expect(window.getFabFreeStats()).rejects.toThrow(/getFabFreeStats is already running/);
+    expect(fake.calls.length).toBe(callsBefore);
+    // The refused claim run installed nothing.
+    expect(window.fabClaimStop).toBeUndefined();
+    expect(window.__fabClaimSummary).toBeUndefined();
+
+    hold.release();
+    expect((await stats).total).toBe(0);
+    expect(patchValues()).toEqual([false, true]);
+    expect(window.__fabClaimLock).toBeUndefined();
+  });
+
+  test("is held for the whole operation, including the restore, and released after success", async () => {
+    singleTypeScope([listing("a")]);
+    const seen = [];
+    fake.hook = () => {
+      seen.push(window.__fabClaimLock);
+    };
+    await window.getFabFreeStats();
+    expect([...new Set(seen)]).toEqual(["getFabFreeStats"]);
+    expect(window.__fabClaimLock).toBeUndefined();
+
+    seen.length = 0;
+    await run();
+    expect([...new Set(seen)]).toEqual(["claimFreeFabListings"]);
+    expect(seen).toHaveLength(fake.calls.length - 4); // calls of this run only
+    expect(window.__fabClaimLock).toBeUndefined();
+  });
+
+  test("is released after a thrown error", async () => {
+    fake.hook = (c) => (c.path === "/i/listings/search" ? json({}, 500) : undefined);
+    await expect(run()).rejects.toThrow(/HTTP 500/);
+    expect(window.__fabClaimLock).toBeUndefined();
+    await expect(window.getFabFreeStats()).rejects.toThrow(/HTTP 500/);
+    expect(window.__fabClaimLock).toBeUndefined();
+
+    // A new operation can start right away.
+    fake.hook = null;
+    singleTypeScope([listing("a")]);
+    expect((await run()).claimed).toBe(1);
+  });
+
+  test("is released when the user is not logged in", async () => {
+    fake.me = {};
+    await expect(window.getFabFreeStats()).rejects.toThrow(/not logged in/);
+    expect(window.__fabClaimLock).toBeUndefined();
+    await expect(run()).rejects.toThrow(/not logged in/);
+    expect(window.__fabClaimLock).toBeUndefined();
+  });
+
+  test("is released after a user abort", async () => {
+    singleTypeScope([listing("a"), listing("b")]);
+    fake.hook = (c) => {
+      if (c.method === "POST") window.fabClaimStop();
+    };
+    const summary = await run();
+    expect(summary.stoppedReason).toBe("aborted_by_user");
+    expect(window.__fabClaimLock).toBeUndefined();
+  });
+
+  test("is released after a 429 stop", async () => {
+    singleTypeScope([listing("a"), listing("b")]);
+    fake.claimResponses.set("a", { status: 429, body: "slow down" });
+    const summary = await run();
+    expect(summary.stoppedReason).toBe("blocked_http_429");
+    expect(window.__fabClaimLock).toBeUndefined();
+  });
+
+  test("is released after a too_many_failures stop", async () => {
+    singleTypeScope([listing("a")]);
+    fake.claimResponses.set("a", { status: 400, body: "bad offer" });
+    const summary = await run({ maxConsecutiveFailures: 1 });
+    expect(summary.stoppedReason).toBe("too_many_failures");
+    expect(window.__fabClaimLock).toBeUndefined();
+  });
+
+  test("a call without a CSRF token neither takes nor releases the lock", async () => {
+    document.cookie = "";
+    await expect(run()).rejects.toThrow(/CSRF token not found/);
+    await expect(window.getFabFreeStats()).rejects.toThrow(/CSRF token not found/);
+    expect(window.__fabClaimLock).toBeUndefined();
+    expect(window.fabClaimStop).toBeUndefined();
+
+    document.cookie = "fab_csrftoken=test-token";
+    singleTypeScope([listing("a")]);
+    const hold = holdNext(usersMe);
+    const active = run();
+    const activeStop = window.fabClaimStop;
+    document.cookie = "";
+    await expect(run()).rejects.toThrow(/CSRF token not found/);
+    await expect(window.getFabFreeStats()).rejects.toThrow(/CSRF token not found/);
+    expect(window.__fabClaimLock).toBe("claimFreeFabListings");
+    expect(window.fabClaimStop).toBe(activeStop);
+
+    document.cookie = "fab_csrftoken=test-token";
+    hold.release();
+    expect((await active).claimed).toBe(1);
+    expect(window.__fabClaimLock).toBeUndefined();
+  });
+
+  test("a run only deletes the fabClaimStop handle it installed", async () => {
+    singleTypeScope([listing("a")]);
+    const replacement = () => {};
+    fake.hook = (c) => {
+      if (c.method === "POST") window.fabClaimStop = replacement;
+    };
+    await run();
+    expect(window.fabClaimStop).toBe(replacement);
+  });
+
+  test("an older run's finally leaves a newer run's fabClaimStop in place", async () => {
+    singleTypeScope([listing("a")]);
+    const olderHold = holdNext((c) => c.method === "POST");
+    const older = run();
+    const olderStop = window.fabClaimStop;
+    await olderHold.reached;
+
+    // Simulate a newer run starting while the older one is still finishing (lock bypassed on purpose).
+    delete window.__fabClaimLock;
+    const newerHold = holdNext(usersMe);
+    const newer = run();
+    const newerStop = window.fabClaimStop;
+    expect(typeof newerStop).toBe("function");
+    expect(newerStop).not.toBe(olderStop);
+
+    olderHold.release();
+    await older;
+    expect(window.fabClaimStop).toBe(newerStop);
+
+    newerHold.release();
+    await newer;
+    expect(window.fabClaimStop).toBeUndefined();
+  });
+});
+
+describe("verifiedFound", () => {
+  test("equals claimed when maxItems is hit mid-page", async () => {
+    singleTypeScope([listing("a"), listing("b"), listing("c"), listing("d")]);
+    const summary = await run({ maxItems: 2 });
+    expect(summary.claimed).toBe(2);
+    expect(summary.verifiedFound).toBe(2);
+    expect(claimedUids()).toEqual(["a", "b"]);
+  });
+
+  test("equals claimed when maxItems is hit mid-page on a later page", async () => {
+    singleTypeScope([listing("a"), listing("b")], [listing("c"), listing("d"), listing("e")]);
+    const summary = await run({ maxItems: 3 });
+    expect(summary.claimed).toBe(3);
+    expect(summary.verifiedFound).toBe(3);
+    expect(pageCalls()).toHaveLength(2);
+  });
+
+  test("counts failed attempts but not items left unprocessed", async () => {
+    singleTypeScope([listing("a"), listing("b"), listing("c"), listing("d")]);
+    fake.claimResponses.set("a", { status: 400, body: "bad offer" });
+    const summary = await run({ maxItems: 2 });
+    expect(claimedUids()).toEqual(["a", "b", "c"]);
+    expect(summary.claimed).toBe(2);
+    expect(summary.verifiedFound).toBe(summary.claimed + summary.failed.length);
+    expect(summary.verifiedFound).toBe(3);
+  });
+});
+
+describe("unclassified errors", () => {
+  const failOnCursor = (cursor) => (c) =>
+    c.path === "/i/listings/search" && c.query.get("cursor") === cursor ? json({}, 500) : undefined;
+
+  test("a dry run keeps its preview items on the thrown error's summary", async () => {
+    singleTypeScope([listing("a"), listing("b")], [listing("c")]);
+    fake.hook = failOnCursor("cur-1");
+    const err = await run({ dryRun: true, maxItems: 10 }).catch((e) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err.status).toBe(500);
+    expect(err.summary).toBe(window.__fabClaimSummary);
+    expect(err.summary.items.map((i) => i.uid)).toEqual(["a", "b"]);
+    expect(err.summary.verifiedFound).toBe(2);
+    expect(err.summary.pagesScanned).toBe(1);
+    expect(err.summary.stoppedReason).toBe("error_500");
+    expect(err.summary.active).toBe(false);
+    expect(Number.isNaN(Date.parse(err.summary.finishedAt))).toBe(false);
+    expect(err.summary.preferenceRestored).toBe(true);
+    expect(claimCalls()).toHaveLength(0);
+    expect(patchValues()).toEqual([false, true]);
+    expect(console.error).toHaveBeenCalledWith(
+      "[FabClaim] Run failed (error_500). Partial summary: window.__fabClaimSummary"
+    );
+  });
+
+  test("a real run attaches its partial summary without preview items", async () => {
+    singleTypeScope([listing("a")], [listing("b")]);
+    fake.hook = failOnCursor("cur-1");
+    const err = await run().catch((e) => e);
+    expect(err.status).toBe(500);
+    expect(err.summary).toBe(window.__fabClaimSummary);
+    expect(err.summary.claimed).toBe(1);
+    expect(err.summary.lastClaimedTitle).toBe("Title a");
+    expect(err.summary.items).toBeUndefined();
+    expect(err.summary.stoppedReason).toBe("error_500");
+  });
+
+  test("a network error carries the summary and is recorded by message", async () => {
+    singleTypeScope([listing("a"), listing("b")]);
+    fake.hook = (c) => {
+      if (c.method === "POST" && c.path.includes("/b/")) throw new TypeError("Failed to fetch");
+    };
+    const err = await run().catch((e) => e);
+    expect(err).toBeInstanceOf(TypeError);
+    expect(err.summary.stoppedReason).toBe("error_Failed to fetch");
+    expect(err.summary.claimed).toBe(1);
+    expect(console.error).toHaveBeenCalledWith(
+      "[FabClaim] Run failed (error_Failed to fetch). Partial summary: window.__fabClaimSummary"
+    );
+  });
+
+  test("an error before any page still returns an empty preview list in a dry run", async () => {
+    fake.me = {};
+    const err = await run({ dryRun: true, maxItems: 5 }).catch((e) => e);
+    expect(err.message).toMatch(/not logged in/);
+    expect(err.summary.items).toEqual([]);
+    expect(err.summary.stoppedReason).toBe("error_You are not logged in on www.fab.com.");
+  });
+
+  test("classified stops neither throw nor log the run-failed message", async () => {
+    singleTypeScope([listing("a")]);
+    fake.claimResponses.set("a", { status: 429, body: "slow down" });
+    const summary = await run();
+    expect(summary.stoppedReason).toBe("blocked_http_429");
+    const failedLines = console.error.mock.calls.filter((args) => String(args[0]).includes("Run failed"));
+    expect(failedLines).toHaveLength(0);
+  });
+});
+
+describe("ownedHidden and preferenceRestored", () => {
+  test("a preference that was on is toggled: ownedHidden true, preferenceRestored true", async () => {
+    singleTypeScope([listing("a")]);
+    let atStart;
+    let live;
+    fake.hook = (c) => {
+      const s = window.__fabClaimSummary;
+      if (c.path === "/i/users/me") atStart = { ownedHidden: s.ownedHidden, preferenceRestored: s.preferenceRestored };
+      if (c.method === "POST") live = { ownedHidden: s.ownedHidden, preferenceRestored: s.preferenceRestored };
+    };
+    const summary = await run();
+    expect(atStart).toEqual({ ownedHidden: null, preferenceRestored: null });
+    expect(live).toEqual({ ownedHidden: true, preferenceRestored: null });
+    expect(summary.ownedHidden).toBe(true);
+    expect(summary.preferenceRestored).toBe(true);
+
+    fake.hook = null;
+    const stats = await window.getFabFreeStats();
+    expect(stats.ownedHidden).toBe(true);
+  });
+
+  test("a preference that was already off: owned items are hidden, nothing to restore", async () => {
+    fake.me.preferences.showMyLibraryProducts = false;
+    singleTypeScope([listing("a")]);
+    const summary = await run();
+    expect(summary.ownedHidden).toBe(true);
+    expect(summary.preferenceRestored).toBeNull();
+    const stats = await window.getFabFreeStats();
+    expect(stats.ownedHidden).toBe(true);
+    expect(patchCalls()).toHaveLength(0);
+  });
+
+  test.each([
+    ["no preferences object", { uid: "user-1" }],
+    ["no showMyLibraryProducts value", { uid: "user-1", preferences: {} }],
+  ])("%s: ownedHidden false, nothing to restore", async (_label, me) => {
+    fake.me = me;
+    singleTypeScope([listing("a")]);
+    const summary = await run();
+    expect(summary.ownedHidden).toBe(false);
+    expect(summary.preferenceRestored).toBeNull();
+    const stats = await window.getFabFreeStats();
+    expect(stats.ownedHidden).toBe(false);
+    expect(patchCalls()).toHaveLength(0);
+  });
+
+  test("hideOwnedViaPreference: false reports the preference as it is", async () => {
+    singleTypeScope([listing("a")]);
+    const shown = await run({ hideOwnedViaPreference: false });
+    expect(shown.ownedHidden).toBe(false);
+    expect(shown.preferenceRestored).toBeNull();
+    expect((await window.getFabFreeStats({ hideOwnedViaPreference: false })).ownedHidden).toBe(false);
+
+    fake.me.preferences.showMyLibraryProducts = false;
+    const hidden = await run({ hideOwnedViaPreference: false });
+    expect(hidden.ownedHidden).toBe(true);
+    expect(hidden.preferenceRestored).toBeNull();
+    expect((await window.getFabFreeStats({ hideOwnedViaPreference: false })).ownedHidden).toBe(true);
+    expect(patchCalls()).toHaveLength(0);
+  });
+
+  test("a failed restore PATCH sets preferenceRestored to false and the run still returns", async () => {
+    singleTypeScope([listing("a")]);
+    fake.hook = (c) => (c.method === "PATCH" && c.body.show_my_library_products === true ? json({}, 500) : undefined);
+    const summary = await run();
+    expect(summary.stoppedReason).toBeNull();
+    expect(summary.claimed).toBe(1);
+    expect(summary.ownedHidden).toBe(true);
+    expect(summary.preferenceRestored).toBe(false);
+    expect(patchValues()).toEqual([false, true]);
+    const warnLines = console.warn.mock.calls.map((args) => String(args[0]));
+    expect(warnLines.some((line) => line.startsWith("[FabClaim] Could not restore show_my_library_products."))).toBe(
+      true
+    );
+  });
+
+  test("a failed hide PATCH still triggers a restore attempt (claim run)", async () => {
+    singleTypeScope([listing("a")]);
+    fake.hook = (c) => (c.method === "PATCH" && c.body.show_my_library_products === false ? json({}, 500) : undefined);
+    const err = await run().catch((e) => e);
+    expect(err.status).toBe(500);
+    expect(patchValues()).toEqual([false, true]);
+    expect(searchCalls()).toHaveLength(0);
+    expect(claimCalls()).toHaveLength(0);
+    expect(err.summary.stoppedReason).toBe("error_500");
+    expect(err.summary.ownedHidden).toBeNull();
+    expect(err.summary.preferenceRestored).toBe(true);
+  });
+
+  test("a failed hide PATCH still triggers a restore attempt (stats)", async () => {
+    fake.hook = (c) => (c.method === "PATCH" && c.body.show_my_library_products === false ? json({}, 500) : undefined);
+    const err = await window.getFabFreeStats().catch((e) => e);
+    expect(err.status).toBe(500);
+    expect(patchValues()).toEqual([false, true]);
+    expect(searchCalls()).toHaveLength(0);
+  });
+
+  test("a 429 on the hide PATCH stops the run without throwing and sends no restore", async () => {
+    fake.hook = (c) => (c.method === "PATCH" && c.body.show_my_library_products === false ? json({}, 429) : undefined);
+    const summary = await run();
+    expect(summary.stoppedReason).toBe("blocked_http_429");
+    expect(summary.ownedHidden).toBeNull();
+    // Fab refused the change, so nothing was hidden and there is nothing to restore or warn about.
+    expect(summary.preferenceRestored).toBeNull();
+    expect(patchValues()).toEqual([false]);
+    expect(activePageHide()).toEqual([]);
+    const warnLines = console.warn.mock.calls.map((args) => String(args[0]));
+    expect(warnLines.some((line) => line.includes("Could not restore"))).toBe(false);
+  });
+
+  test("a 4xx on the hide PATCH in stats throws without a restore and releases everything", async () => {
+    fake.hook = (c) => (c.method === "PATCH" && c.body.show_my_library_products === false ? json({}, 403) : undefined);
+    const err = await window.getFabFreeStats().catch((e) => e);
+    expect(err.status).toBe(403);
+    expect(patchValues()).toEqual([false]);
+    expect(searchCalls()).toHaveLength(0);
+    expect(addedPageHide()).toHaveLength(1);
+    expect(activePageHide()).toEqual([]);
+    expect(window.__fabClaimLock).toBeUndefined();
+  });
+
+  test("hide and restore both failing leaves preferenceRestored false", async () => {
+    fake.hook = (c) => (c.method === "PATCH" ? json({}, 500) : undefined);
+    const err = await run().catch((e) => e);
+    expect(err.status).toBe(500);
+    expect(err.summary.preferenceRestored).toBe(false);
+    expect(patchValues()).toEqual([false, true]);
+  });
+});
+
+describe("pagehide restore", () => {
+  test("the listener is added before the hide PATCH and removed before the restore PATCH", async () => {
+    const seen = [];
+    fake.hook = (c) => {
+      if (c.method === "PATCH") seen.push([c.body.show_my_library_products, activePageHide().length]);
+    };
+    await window.getFabFreeStats();
+    expect(seen).toEqual([
+      [false, 1],
+      [true, 0],
+    ]);
+    expect(addedPageHide()).toHaveLength(1);
+    expect(removedPageHide()).toEqual(addedPageHide());
+    expect(activePageHide()).toEqual([]);
+
+    resetWindowListeners();
+    seen.length = 0;
+    singleTypeScope([listing("a")]);
+    await run();
+    expect(seen).toEqual([
+      [false, 1],
+      [true, 0],
+    ]);
+    expect(addedPageHide()).toHaveLength(1);
+    expect(removedPageHide()).toEqual(addedPageHide());
+  });
+
+  test.each([
+    ["the preference is already off", () => (fake.me.preferences.showMyLibraryProducts = false), {}],
+    ["the user has no preference value", () => (fake.me = { uid: "user-1" }), {}],
+    ["hideOwnedViaPreference is false", () => {}, { hideOwnedViaPreference: false }],
+  ])("no listener is added when %s", async (_label, setup, opts) => {
+    setup();
+    singleTypeScope([listing("a")]);
+    await window.getFabFreeStats(opts);
+    await run(opts);
+    expect(windowListeners.added).toEqual([]);
+    expect(windowListeners.removed).toEqual([]);
+  });
+
+  test("the listener is removed when the run throws, is aborted, or the hide PATCH fails", async () => {
+    fake.hook = (c) => (c.path === "/i/listings/search" ? json({}, 500) : undefined);
+    await expect(run()).rejects.toThrow(/HTTP 500/);
+    expect(addedPageHide()).toHaveLength(1);
+    expect(activePageHide()).toEqual([]);
+
+    resetWindowListeners();
+    singleTypeScope([listing("a"), listing("b")]);
+    fake.hook = (c) => {
+      if (c.method === "POST") window.fabClaimStop();
+    };
+    expect((await run()).stoppedReason).toBe("aborted_by_user");
+    expect(addedPageHide()).toHaveLength(1);
+    expect(activePageHide()).toEqual([]);
+
+    resetWindowListeners();
+    fake.hook = (c) => (c.method === "PATCH" && c.body.show_my_library_products === false ? json({}, 500) : undefined);
+    await expect(window.getFabFreeStats()).rejects.toThrow(/HTTP 500/);
+    expect(addedPageHide()).toHaveLength(1);
+    expect(activePageHide()).toEqual([]);
+  });
+
+  test("a pagehide mid-run sends a keepalive PATCH that turns the preference back on", async () => {
+    singleTypeScope([listing("a")]);
+    let sentSynchronously;
+    fake.hook = (c) => {
+      if (c.method === "POST" && sentSynchronously === undefined) {
+        const before = fake.calls.length;
+        firePageHide();
+        // Browsers only honor requests started synchronously inside pagehide.
+        sentSynchronously = fake.calls.length - before;
+      }
+    };
+    const summary = await run();
+    expect(sentSynchronously).toBe(1);
+
+    const keepalive = patchCalls().filter((c) => c.keepalive);
+    expect(keepalive).toHaveLength(1);
+    const [k] = keepalive;
+    expect(k.path).toBe("/i/users/me/preferences");
+    expect(k.body).toEqual({ show_my_library_products: true });
+    expect(k.credentials).toBe("same-origin");
+    expect(k.keepalive).toBe(true);
+    // Not tied to the run's abort signal: it must outlive the page.
+    expect(k.signal).toBeUndefined();
+    expect(k.headers.get("Content-Type")).toBe("application/json");
+    expect(k.headers.get("X-CsrfToken")).toBe("test-token");
+    expect(k.headers.get("X-Requested-With")).toBe("XMLHttpRequest");
+
+    // Order: hide, the claim, the keepalive restore, then the normal restore.
+    expect(fake.calls.filter((c) => c.method !== "GET").map((c) => c.method + (c.keepalive ? "+keepalive" : ""))).toEqual([
+      "PATCH",
+      "POST",
+      "PATCH+keepalive",
+      "PATCH",
+    ]);
+    expect(patchValues()).toEqual([false, true, true]);
+    expect(summary.claimed).toBe(1);
+    expect(summary.preferenceRestored).toBe(true);
+  });
+
+  test("the keepalive PATCH uses the current CSRF cookie, falling back to the run's token", async () => {
+    singleTypeScope([listing("a"), listing("b")]);
+    let posts = 0;
+    fake.hook = (c) => {
+      if (c.method !== "POST") return;
+      posts += 1;
+      if (posts === 1) {
+        document.cookie = "fab_csrftoken=rotated-token";
+        firePageHide();
+      } else if (posts === 2) {
+        document.cookie = "";
+        firePageHide();
+        document.cookie = "fab_csrftoken=test-token";
+      }
+    };
+    await run();
+    const tokens = patchCalls()
+      .filter((c) => c.keepalive)
+      .map((c) => c.headers.get("X-CsrfToken"));
+    expect(tokens).toEqual(["rotated-token", "test-token"]);
+  });
+
+  test("a failing keepalive request is swallowed", async () => {
+    singleTypeScope([listing("a")]);
+    let fired = 0;
+    fake.hook = (c) => {
+      if (c.keepalive) throw new TypeError("Failed to fetch"); // async rejection
+      if (c.method === "POST" && fired === 0) {
+        fired += 1;
+        expect(() => firePageHide()).not.toThrow();
+        // A synchronous throw from fetch itself is ignored too.
+        const realFetch = globalThis.fetch;
+        globalThis.fetch = () => {
+          throw new TypeError("sync failure");
+        };
+        try {
+          expect(() => firePageHide()).not.toThrow();
+        } finally {
+          globalThis.fetch = realFetch;
+        }
+      }
+    };
+    const summary = await run();
+    expect(fired).toBe(1);
+    expect(summary.claimed).toBe(1);
+    expect(summary.stoppedReason).toBeNull();
+    expect(summary.preferenceRestored).toBe(true);
+  });
+
+  test("a pagehide after the run sends nothing", async () => {
+    singleTypeScope([listing("a")]);
+    await run();
+    const callsAfterRun = fake.calls.length;
+    firePageHide();
+    expect(fake.calls.length).toBe(callsAfterRun);
+  });
+});
+
+describe("console count labels", () => {
+  const logLines = () => console.log.mock.calls.map((args) => String(args[0]));
+
+  const scenarios = [
+    ["the preference was on (toggled)", () => {}, {}, true],
+    ["the preference was already off", () => (fake.me.preferences.showMyLibraryProducts = false), {}, true],
+    ["the user has no preference value", () => (fake.me = { uid: "user-1" }), {}, false],
+    ["hideOwnedViaPreference is false", () => {}, { hideOwnedViaPreference: false }, false],
+  ];
+
+  test.each(scenarios)("getFabFreeStats when %s", async (_label, setup, opts, hidden) => {
+    setup();
+    fake.buckets = { "3d-model": { docCount: 4 }, material: { docCount: 2 } };
+    await window.getFabFreeStats(opts);
+    await window.getFabFreeStats({ ...opts, seller: "Some Seller" });
+    const lines = logLines();
+    if (hidden) {
+      expect(lines).toContain("[FabClaim] Unowned free items for entire Fab platform: 6");
+      expect(lines).toContain('[FabClaim] Unowned free items for seller "Some Seller": 6');
+    } else {
+      expect(lines).toContain("[FabClaim] Free items (owned items included) for entire Fab platform: 6");
+      expect(lines).toContain('[FabClaim] Free items (owned items included) for seller "Some Seller": 6');
+      expect(lines.some((line) => /unowned/i.test(line))).toBe(false);
+    }
+  });
+
+  test.each(scenarios)("claimFreeFabListings when %s", async (_label, setup, opts, hidden) => {
+    setup();
+    fake.buckets = { "3d-model": { docCount: 4 }, material: { docCount: 2 } };
+    await run({ ...opts, dryRun: true });
+    const lines = logLines();
+    if (hidden) {
+      expect(lines).toContain("[FabClaim] Scope: ALL_PLATFORM | Estimated unowned free items: 6");
+    } else {
+      expect(lines).toContain("[FabClaim] Scope: ALL_PLATFORM | Estimated free items (owned items included): 6");
+      expect(lines.some((line) => /unowned/i.test(line))).toBe(false);
+    }
+  });
+});
+
+describe("skipped listing types", () => {
+  const skipWarnings = () =>
+    console.warn.mock.calls.map((args) => String(args[0])).filter((line) => line.includes("Skipping listing type"));
+
+  test("warns for each non-empty bucket type that is not a known listing type", async () => {
+    fake.buckets = {
+      "3d-model": { docCount: 2 },
+      bundle: { docCount: 1 },
+      "unknown-type": { docCount: 3 },
+      "other-unknown": { docCount: 1 },
+      "empty-unknown": { docCount: 0 },
+    };
+    await run();
+    expect(skipWarnings()).toEqual([
+      '[FabClaim] Skipping listing type "other-unknown" (1 items): not in /i/taxonomy/listing-types.',
+      '[FabClaim] Skipping listing type "unknown-type" (3 items): not in /i/taxonomy/listing-types.',
+    ]);
+    expect(pageCalls().map((c) => partKeyFromQuery(c.query))).toEqual([partKey("", "", "bundle"), partKey("3d-model")]);
+  });
+
+  test("does not warn when every type is known", async () => {
+    fake.buckets = { "3d-model": { docCount: 2 }, material: { docCount: 1 }, bundle: { docCount: 1 } };
+    await run();
+    expect(skipWarnings()).toEqual([]);
+  });
+
+  test("warns for a type missing from a plain-array listing-types response", async () => {
+    fake.listingTypes = [{ code: "material" }];
+    fake.buckets = { material: { docCount: 1 }, "3d-model": { docCount: 2 } };
+    await run();
+    expect(skipWarnings()).toEqual([
+      '[FabClaim] Skipping listing type "3d-model" (2 items): not in /i/taxonomy/listing-types.',
+    ]);
+  });
+
+  test("does not warn when the config skips partitioning", async () => {
+    fake.buckets = { "unknown-type": { docCount: 3 } };
+    await run({ categories: ["a--b"] });
+    expect(skipWarnings()).toEqual([]);
   });
 });

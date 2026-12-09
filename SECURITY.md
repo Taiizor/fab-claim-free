@@ -41,7 +41,8 @@ Anything pasted into that console can act as you on Fab. The script itself:
   `csrfmiddlewaretoken` field) and sends it only in the `X-CsrfToken` header of those
   requests;
 - reads your profile (`/i/users/me`) and may switch your "Show products in My Library"
-  preference off during a scan, restoring it afterwards;
+  preference off during a scan, restoring it afterwards (if the tab is closed or reloaded
+  mid-run, only a best-effort restore request can be sent as the page goes away);
 - adds listings it has verified as free (price 0) and not yet owned to your library;
 - sends nothing to any other host, stores nothing outside the page, and logs no cookies or
   tokens.

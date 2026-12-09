@@ -65,7 +65,8 @@ bun test
 
 Automated tests never touch the real site (see [Tests](#tests)). To try a change in a
 browser, log in on www.fab.com, open DevTools > Console, paste the whole file and start
-with read-only calls:
+with calls that claim nothing (they still switch the "Show products in My Library"
+preference off and back on):
 
 ```js
 await getFabFreeStats();
@@ -90,7 +91,8 @@ Rules:
   library contents.
 - Every change in behavior comes with a test: new options, new endpoints, new
   `stoppedReason` values, and especially anything around the HTTP 429 / 403 stop, the
-  free and unowned verification, and the preference restore.
+  `maxConsecutiveFailures` stop, the free and unowned verification, the preference
+  restore and the one-operation-at-a-time lock.
 - Keep tests fast: pass small `delayMs` / `pageDelayMs` values (or `0`) instead of waiting
   for the real defaults.
 
@@ -123,9 +125,9 @@ it stays small, plain and cautious:
   `/** ... */` comment; keep them accurate and add one to new functions. The header
   comment is the in-console usage guide: update it when usage changes.
 - **Public surface.** The globals are `getFabFreeStats`, `claimFreeFabListings`,
-  `fabClaimStop` and `__fabClaimSummary` on `window`. Changing an option, a default, a
-  summary field or a `stoppedReason` value is a user-facing change: update the README,
-  `docs/how-it-works.md` and the changelog.
+  `fabClaimStop`, `__fabClaimSummary` and `__fabClaimLock` on `window`. Changing an
+  option, a default, a summary field or a `stoppedReason` value is a user-facing change:
+  update the README, `docs/how-it-works.md` and the changelog.
 - **Conservative request pacing.** Claims run one at a time with `delayMs` (default
   1500 ms) between them and `pageDelayMs` (default 150 ms) between search pages. Do not
   lower the defaults and do not parallelize claims.
@@ -133,15 +135,21 @@ it stays small, plain and cautious:
   `cf_challenge` page, and any other API request (`fetchJson`: login check, search,
   verification, taxonomy, hiding the preference) that fails with 429 or 403, must end
   the run at once with `stoppedReason: "blocked_http_<status>"`. No automatic retries
-  around it.
+  around it. Keep the `maxConsecutiveFailures` stop (`too_many_failures`) and its
+  default of 5 as well, so systematic claim failures cannot run through the whole scope.
 - **Only verified free, unowned listings.** An item is claimed only when the search result
   has a price of 0 and an offer, `/i/listings/prices-infos` confirms the offer currently
   costs 0 (`discountedPrice` 0, or `price` 0 without a discount), and
   `/i/users/me/listings-states` says it is not acquired yet. Keep every part of that check.
-- **Keep the preference restore in `finally`.** `withOwnedHidden` may switch off
+- **Keep the cleanup in `finally`.** `withOwnedHidden` may switch off
   "Show products in My Library" (`show_my_library_products`) for the scan; restoring it
-  must stay in the `finally` block so it also runs on errors, blocks and
-  `fabClaimStop()`.
+  and removing its `pagehide` listener (the best-effort `keepalive` restore for a closed
+  or reloaded tab) must stay in its `finally` block so they also run on errors, blocks
+  and `fabClaimStop()`. Mark the preference as toggled before the hiding request, so a
+  hide with an unknown outcome (network error, 5xx) is still restored; only a 4xx
+  refusal, which changed nothing, clears the mark. Likewise, releasing the `window.__fabClaimLock` lock
+  must stay in the `finally` blocks of `getFabFreeStats` and `claimFreeFabListings`, or
+  every later call in the tab would be refused.
 - **Stoppable.** Waits and scan / claim requests take the run's `AbortSignal`, so
   `window.fabClaimStop()` ends the run promptly. The preference `PATCH` requests take no
   signal, so the restore still runs after a stop; keep it that way.

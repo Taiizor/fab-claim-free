@@ -2,15 +2,19 @@
  * Fab.com Platform-Wide Bulk Free Listing Claimer (Browser DevTools Console Script)
  *
  * Works across the entire Fab marketplace (default) or for specific sellers/types/categories.
- * Note: This targets permanently free listings (`is_free=1`, base price === 0).
+ * Note: This targets permanently free listings (`is_free=1`, confirmed to cost 0 via prices-infos).
  * Limited-time 100%-discounted paid listings use Fab's cart/checkout flow separately.
+ *
+ * While a scan runs, the "Show products in My Library" preference is switched off (if it was on)
+ * so search skips owned items; it is restored afterwards, and a best-effort restore is also sent
+ * if the tab is closed or reloaded mid-run. Only one stats/claim operation can run at a time per tab.
  *
  * Usage:
  *   1. Log in to https://www.fab.com (any page on www.fab.com).
  *   2. Open Browser DevTools -> Console, paste this entire file, and press Enter.
- *   3. Check remaining unclaimed free counts across the whole platform (1 fast GET):
+ *   3. Check remaining unclaimed free counts across the whole platform (one aggregated search):
  *        await getFabFreeStats();
- *   4. Preview a sample batch (read-only):
+ *   4. Preview a sample batch (claims nothing):
  *        await claimFreeFabListings({ dryRun: true, maxItems: 50 });
  *   5. Claim across the entire platform in batches (recommended to avoid rate limits):
  *        await claimFreeFabListings({ maxItems: 50, delayMs: 1500 });
@@ -35,6 +39,7 @@
     delayMs: 1500,
     pageDelayMs: 150,
     maxItems: Infinity,
+    maxConsecutiveFailures: 5, // stop after this many failed claims in a row (0 or Infinity = never)
     dryRun: false,
     hideOwnedViaPreference: true,
     logEvery: 10,
@@ -84,6 +89,26 @@
     return res.json();
   }
 
+  /**
+   * Ensures only one stats/claim operation toggles the library preference at a time.
+   * Kept on `window` so a second paste of this script sees the same lock.
+   */
+  function acquireLock(name) {
+    if (window.__fabClaimLock) {
+      const hint =
+        window.__fabClaimLock === "claimFreeFabListings"
+          ? "Call window.fabClaimStop?.() and wait for it to finish first."
+          : "Wait for it to finish first.";
+      throw new Error(`[FabClaim] ${window.__fabClaimLock} is already running. ${hint}`);
+    }
+    window.__fabClaimLock = name;
+    return () => {
+      if (window.__fabClaimLock === name) {
+        delete window.__fabClaimLock;
+      }
+    };
+  }
+
   /** Updates the user's `show_my_library_products` preference (snake_case required by API). */
   async function setShowMyLibraryPreference(showMyLibraryProducts, csrfToken) {
     return fetchJson("/i/users/me/preferences", {
@@ -126,8 +151,11 @@
     return params;
   }
 
-  /** Runs `fn` while temporarily hiding already-owned library products, then restores preference. */
-  async function withOwnedHidden(enabled, csrfToken, signal, fn) {
+  /**
+   * Runs `fn({ ownedHidden })` while temporarily hiding already-owned library products, then restores
+   * the preference. Writes `ownedHidden` and `preferenceRestored` into `state`.
+   */
+  async function withOwnedHidden(enabled, csrfToken, signal, fn, state = {}) {
     const me = await fetchJson("/i/users/me", { signal });
     if (!me?.uid) {
       throw new Error("You are not logged in on www.fab.com.");
@@ -135,21 +163,61 @@
 
     const originalShowOwned = me.preferences?.showMyLibraryProducts;
     let toggledPreference = false;
+    state.preferenceRestored = null;
+
+    // Best-effort restore if the tab is closed, reloaded or navigated away mid-run,
+    // because the finally block below never runs in that case.
+    function onPageHide() {
+      try {
+        fetch("/i/users/me/preferences", {
+          method: "PATCH",
+          credentials: "same-origin",
+          keepalive: true,
+          headers: {
+            "Content-Type": "application/json",
+            "X-CsrfToken": getCsrfToken() || csrfToken,
+            "X-Requested-With": "XMLHttpRequest",
+          },
+          body: JSON.stringify({ show_my_library_products: true }),
+        }).catch(() => {});
+      } catch {
+        // Ignore: the page is going away.
+      }
+    }
 
     try {
       if (enabled && originalShowOwned === true) {
         console.log("[FabClaim] Temporarily hiding owned products during scan...");
-        await setShowMyLibraryPreference(false, csrfToken);
+        // Marked before the request: restoring the original value is harmless even if hiding failed.
         toggledPreference = true;
+        window.addEventListener("pagehide", onPageHide);
+        try {
+          await setShowMyLibraryPreference(false, csrfToken);
+        } catch (hideErr) {
+          // A 4xx means Fab answered and refused, so nothing changed and there is nothing to restore.
+          // Network errors, 5xx and unreadable responses leave the outcome unknown, so the restore still runs.
+          if (hideErr.status >= 400 && hideErr.status < 500) {
+            toggledPreference = false;
+            window.removeEventListener("pagehide", onPageHide);
+          }
+          throw hideErr;
+        }
       }
-      return await fn();
+      state.ownedHidden = toggledPreference || originalShowOwned === false;
+      return await fn({ ownedHidden: state.ownedHidden });
     } finally {
       if (toggledPreference) {
+        window.removeEventListener("pagehide", onPageHide);
         try {
           await setShowMyLibraryPreference(true, getCsrfToken() || csrfToken);
+          state.preferenceRestored = true;
           console.log('[FabClaim] Restored "Show products in My Library" preference.');
         } catch (restoreErr) {
-          console.warn("[FabClaim] Could not restore show_my_library_products:", restoreErr);
+          state.preferenceRestored = false;
+          console.warn(
+            '[FabClaim] Could not restore show_my_library_products. Turn "Show products in My Library" back on in Fab\'s search filters, or see the README.',
+            restoreErr
+          );
         }
       }
     }
@@ -239,6 +307,9 @@
       }
 
       if (!validTypes.has(listingType)) {
+        console.warn(
+          `[FabClaim] Skipping listing type "${listingType}" (${bucket.docCount || 0} items): not in /i/taxonomy/listing-types.`
+        );
         continue;
       }
 
@@ -349,12 +420,25 @@
       throw new Error("CSRF token not found. Make sure you are logged in on www.fab.com.");
     }
 
-    const stats = await withOwnedHidden(config.hideOwnedViaPreference, csrfToken, undefined, () =>
-      fetchCategoryAggregations(config)
-    );
+    const releaseLock = acquireLock("getFabFreeStats");
+    const state = {};
+    let stats;
+    try {
+      stats = await withOwnedHidden(
+        config.hideOwnedViaPreference,
+        csrfToken,
+        undefined,
+        () => fetchCategoryAggregations(config),
+        state
+      );
+    } finally {
+      releaseLock();
+    }
+    stats.ownedHidden = state.ownedHidden;
 
     const scopeLabel = config.seller ? `seller "${config.seller}"` : "entire Fab platform";
-    console.log(`[FabClaim] Unowned free items for ${scopeLabel}: ${stats.total}`);
+    const countLabel = stats.ownedHidden ? "Unowned free items" : "Free items (owned items included)";
+    console.log(`[FabClaim] ${countLabel} for ${scopeLabel}: ${stats.total}`);
     console.table(stats.byType);
     return stats;
   }
@@ -367,11 +451,13 @@
       throw new Error("CSRF token not found. Make sure you are logged in on www.fab.com.");
     }
 
+    const releaseLock = acquireLock("claimFreeFabListings");
     const controller = new AbortController();
-    window.fabClaimStop = () => {
+    const stop = () => {
       console.warn("[FabClaim] Stop requested by user.");
       controller.abort();
     };
+    window.fabClaimStop = stop;
 
     const summary = {
       active: true,
@@ -387,6 +473,8 @@
       lastClaimedTitle: null,
       failed: [],
       lastCursor: config.startCursor,
+      ownedHidden: null,
+      preferenceRestored: null,
       stoppedReason: null,
     };
     window.__fabClaimSummary = summary;
@@ -394,12 +482,11 @@
     const previewItems = [];
 
     try {
-      await withOwnedHidden(config.hideOwnedViaPreference, csrfToken, controller.signal, async () => {
+      await withOwnedHidden(config.hideOwnedViaPreference, csrfToken, controller.signal, async ({ ownedHidden }) => {
         const stats = await fetchCategoryAggregations(config, controller.signal);
         summary.totalEstimatedRemaining = stats.total;
-        console.log(
-          `[FabClaim] Scope: ${summary.scope} | Estimated unowned free items: ${stats.total}`
-        );
+        const countLabel = ownedHidden ? "Estimated unowned free items" : "Estimated free items (owned items included)";
+        console.log(`[FabClaim] Scope: ${summary.scope} | ${countLabel}: ${stats.total}`);
 
         if (config.dryRun && !Number.isFinite(config.maxItems)) {
           console.table(stats.byType);
@@ -411,6 +498,7 @@
         summary.partitionsTotal = partitions.length;
 
         const seenUids = new Set();
+        let consecutiveFailures = 0;
 
         for (let pIdx = 0; pIdx < partitions.length; pIdx++) {
           const partition = partitions[pIdx];
@@ -441,6 +529,7 @@
             const verified = await filterUnownedFreeItems(data.results || [], controller.signal);
 
             for (const raw of verified) {
+              if (!config.dryRun && summary.claimed >= config.maxItems) break;
               if (seenUids.has(raw.uid)) continue;
               seenUids.add(raw.uid);
 
@@ -459,8 +548,6 @@
                 continue;
               }
 
-              if (summary.claimed >= config.maxItems) break;
-
               const result = await claimSingleListing(
                 item,
                 getCsrfToken() || csrfToken,
@@ -468,6 +555,7 @@
               );
 
               if (result.ok) {
+                consecutiveFailures = 0;
                 summary.claimed += 1;
                 summary.lastClaimedTitle = item.title;
                 if (summary.claimed % config.logEvery === 0 || summary.claimed === config.maxItems) {
@@ -489,7 +577,15 @@
                   );
                   break;
                 }
+                consecutiveFailures += 1;
                 console.warn(`[FabClaim] Failed for ${item.uid} (${item.title}): HTTP ${result.status}`);
+                if (config.maxConsecutiveFailures > 0 && consecutiveFailures >= config.maxConsecutiveFailures) {
+                  summary.stoppedReason = "too_many_failures";
+                  console.error(
+                    `[FabClaim] Stopped after ${consecutiveFailures} failed claims in a row. Check summary.failed before resuming.`
+                  );
+                  break;
+                }
               }
 
               if (summary.claimed < config.maxItems) {
@@ -515,7 +611,7 @@
 
           summary.partitionsCompleted += 1;
         }
-      });
+      }, summary);
     } catch (err) {
       if (err.name === "AbortError") {
         summary.stoppedReason = summary.stoppedReason || "aborted_by_user";
@@ -526,16 +622,22 @@
         );
       } else {
         summary.stoppedReason = `error_${err.status || err.message}`;
+        err.summary = summary;
+        console.error(
+          `[FabClaim] Run failed (${summary.stoppedReason}). Partial summary: window.__fabClaimSummary`
+        );
         throw err;
       }
     } finally {
       summary.active = false;
       summary.finishedAt = new Date().toISOString();
-      delete window.fabClaimStop;
-    }
-
-    if (config.dryRun && Number.isFinite(config.maxItems)) {
-      summary.items = previewItems;
+      if (config.dryRun && Number.isFinite(config.maxItems)) {
+        summary.items = previewItems;
+      }
+      if (window.fabClaimStop === stop) {
+        delete window.fabClaimStop;
+      }
+      releaseLock();
     }
 
     console.log("[FabClaim] Summary:", summary);

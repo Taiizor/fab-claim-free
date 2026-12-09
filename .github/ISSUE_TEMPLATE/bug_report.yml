@@ -72,10 +72,12 @@ body:
     attributes:
       label: Final summary object / stoppedReason
       description: |
-        The object `claimFreeFabListings()` returned (also kept in `window.__fabClaimSummary`, even when
-        the call threw after the run started). `copy(window.__fabClaimSummary)` in the DevTools console copies it as JSON.
-        At least include `stoppedReason`, `pagesScanned`, `verifiedFound`, `claimed` and the `status`
-        values in `failed`. Listing titles may be removed if you prefer.
+        The object `claimFreeFabListings()` returned (also kept in `window.__fabClaimSummary`, and attached
+        to the error as `err.summary`, when the call threw after the run started). `copy(window.__fabClaimSummary)`
+        in the DevTools console copies it as JSON. At least include `stoppedReason` (`null`, `aborted_by_user`,
+        `blocked_http_<status>`, `too_many_failures` or `error_<status-or-message>`), `pagesScanned`,
+        `verifiedFound`, `claimed`, `ownedHidden`, `preferenceRestored` and the `status` values in `failed`.
+        Listing titles may be removed if you prefer. For `getFabFreeStats()`, include `total`, `byType` and `ownedHidden`.
       render: json
     validations:
       required: false
