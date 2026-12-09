@@ -1,0 +1,109 @@
+name: Bug report
+description: Report something in fab-claim-free.js that is not working as expected.
+title: "fix: "
+labels: ["type: bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Please fill in the details below.
+
+        **Before you paste anything:** console output, network logs and screenshots of a logged-in
+        Fab page can contain your session cookies, the `fab_csrftoken` / `csrfmiddlewaretoken` value,
+        your account name or e-mail address. Remove them first. Nobody here will ever ask for them.
+
+        For security vulnerabilities, use [Security Advisories](https://github.com/Taiizor/fab-claim-free/security/advisories/new) instead.
+        This project is unofficial and not affiliated with Epic Games or Fab: problems with your Fab
+        account, purchases or the Fab website itself belong to Fab support.
+  - type: dropdown
+    id: function
+    attributes:
+      label: Function
+      description: Which call shows the problem?
+      options:
+        - getFabFreeStats()
+        - claimFreeFabListings() with dryRun true
+        - claimFreeFabListings() (claiming)
+        - window.fabClaimStop()
+        - Loading / pasting the script
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: What you ran
+      description: The exact command, with every option you passed.
+      placeholder: |
+        await claimFreeFabListings({ listingTypes: ["tool-and-plugin"], maxItems: 50, delayMs: 1500 });
+      render: js
+    validations:
+      required: true
+  - type: input
+    id: browser
+    attributes:
+      label: Browser and version
+      description: Browser, version and OS.
+      placeholder: "Chrome 143, Windows 11"
+    validations:
+      required: true
+  - type: input
+    id: script-version
+    attributes:
+      label: Script version
+      description: The release (see CHANGELOG.md) or the commit you copied fab-claim-free.js from.
+      placeholder: "1.0.0"
+    validations:
+      required: false
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: Final summary object / stoppedReason
+      description: |
+        The object `claimFreeFabListings()` returned (also kept in `window.__fabClaimSummary`, even when
+        the call threw after the run started). `copy(window.__fabClaimSummary)` in the DevTools console copies it as JSON.
+        At least include `stoppedReason`, `pagesScanned`, `verifiedFound`, `claimed` and the `status`
+        values in `failed`. Listing titles may be removed if you prefer.
+      render: json
+    validations:
+      required: false
+  - type: textarea
+    id: console
+    attributes:
+      label: Console output
+      description: |
+        The `[FabClaim]` lines and any errors, plus failing requests (HTTP status and endpoint path)
+        from the Network tab if relevant. Do not paste request headers, cookies or HAR files.
+      render: text
+    validations:
+      required: false
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy
+      options:
+        - label: I removed (redacted) cookies, CSRF tokens, session data and any personal data (account name, e-mail address, order details) from everything above.
+          required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched existing issues for duplicates
+          required: true
+        - label: I used an unmodified copy of fab-claim-free.js from this repository
+          required: false
+        - label: I can reproduce with the latest version on `develop`
+          required: false

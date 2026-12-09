@@ -1,0 +1,36 @@
+{
+  "name": "fab-claim-free",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Browser DevTools console script that bulk-claims permanently free Fab.com listings into your library.",
+  "license": "MIT",
+  "author": "Taiizor",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Taiizor/fab-claim-free.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Taiizor/fab-claim-free/issues"
+  },
+  "homepage": "https://github.com/Taiizor/fab-claim-free#readme",
+  "type": "module",
+  "files": [
+    "fab-claim-free.js"
+  ],
+  "scripts": {
+    "check": "bun build ./fab-claim-free.js --target=browser --outdir=dist",
+    "test": "bun test"
+  },
+  "keywords": [
+    "fab",
+    "fab.com",
+    "unreal-engine",
+    "free-assets",
+    "devtools",
+    "console-script",
+    "automation"
+  ],
+  "engines": {
+    "bun": ">=1.1.0"
+  }
+}

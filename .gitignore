@@ -1,0 +1,23 @@
+# Dependencies & build output
+node_modules/
+dist/
+.bun/
+*.tgz
+
+# Logs & local exports (claim summaries may contain your library data)
+*.log
+fab-claim-*.json
+
+# Environment files
+.env
+.env.*
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.swp
+*~

@@ -1,0 +1,44 @@
+name: CI
+
+# Every check below also runs locally, from the repository root (Bun only, no install step:
+# the project has no dependencies):
+#   bun run check   bundles fab-claim-free.js for the browser target (parse / syntax check)
+#   bun test        runs test/*.test.js against a mocked Fab API (never the live site)
+
+on:
+  push:
+    branches: [develop, main]
+  pull_request:
+    branches: [develop, main]
+  workflow_dispatch:
+
+# Read-only token for every job, also for pull requests from forks.
+permissions:
+  contents: read
+
+# A newer push to the same branch or pull request supersedes running checks.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Check and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Show the Bun version
+        run: bun --version
+      # Bundles the script with --target=browser into dist/ (git-ignored); fails on any
+      # syntax error, so a copy pasted into the DevTools console would parse too.
+      - name: Bundle check
+        run: bun run check
+      # bun:test suite in test/; every request goes to a mocked Fab API, none to fab.com.
+      - name: Tests
+        run: bun test
