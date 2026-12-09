@@ -327,6 +327,10 @@ The lock (see [One operation at a time](#one-operation-at-a-time)) lives on one 
 - Aborting during a claim request cancels it on the client side only. Fab may still have processed it; it is not counted in `claimed`.
 - The consecutive-failure counter only sees uninterrupted streaks. Failures interleaved with successes never trigger `too_many_failures`, so a run can collect up to `maxConsecutiveFailures - 1` failures between two successful claims.
 - `claimSingleListing` returns a `snippet` (the first 200 characters of a failed response body), but the run does not record it in the summary.
+- Observed on the live site (2026-12-09), not guaranteed by the code:
+  - Search cursors are keyset cursors: `cursors.next` is base64 for `o=<offset among ties>&p=<firstPublishedAt of the last result>`. Pages continue after a publish date rather than at a fixed offset, so listings that drop out of the results after being claimed do not shift later pages.
+  - The search index lags behind claims. A listing claimed a moment ago can still be returned with owned products hidden; the `listings-states` check sees it as acquired and skips it.
+  - Bundles you already own can still be returned (and counted in the aggregation) with owned products hidden, so stats can be slightly higher than what a run claims; verification skips them.
 - `getFabFreeStats` cannot be aborted. If one of its requests never settles, it keeps the lock until the page is reloaded.
 - The lock only covers one tab; see [Runs in several tabs](#runs-in-several-tabs).
 
